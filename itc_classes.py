@@ -16,9 +16,7 @@ import pymc as pm
 import pytensor.tensor as pt
 from pytensor.graph import Apply, Op
 import pytensor
-pytensor.config.mode == 'NUMBA'
-import multiprocessing as mp
-mp.set_start_method('fork', force=True)
+
 
 R = 0.001987 # Define the gas constant R
 
@@ -150,7 +148,7 @@ class prior_isotherm:
         factor (float): The ratio factor used in filtering.
     """
 
-    def __init__(self, iso, prior_shape, filtering, prior_width=1, nuisance_bounds=np.array([[-50.0, 50.0],[0.001, 10.0]]), jeffreys_sigma=False, h0_auto=True):
+    def __init__(self, iso, prior_shape, filtering, prior_width=1, nuisance_bounds=np.array([[-50.0, 50.0],[0.001, 10.0]]), jeffreys_sigma=False, h0_auto=True, owner_syringe=True):
         """
         Initializes the prior_isotherm object.
 
@@ -168,7 +166,7 @@ class prior_isotherm:
         self.dim = int(self.iso.number_components + 2) # Calculate the dimensionality of the parameter space (components + 2 nuisance parameters)
         self.prior_shape = prior_shape # Store the prior shape
         self.prior_width = prior_width # Store the prior width
-
+        self.owner_syringe=owner_syringe
         # Determine the bounds for the parameters
         if h0_auto:
             # Automatically determine the h0 bound based on isotherm data
@@ -321,13 +319,19 @@ class prior_isotherm:
         Returns:
             ndarray or scalar: The log-probability density.
         """
-
+        
         shape_return=np.isscalar(x.T[0])
         x = np.atleast_2d(x)
-
+        # build mask: 1 for included params, 0 for excluded
+        mask = np.ones_like(self.iso.in_syringe, dtype=bool)
+        
+        if not self.owner_syringe:
+            # drop syringe params
+            mask = ~self.iso.in_syringe
+            
         if prior_width is None:
             prior_list=self.return_simple_priors(self.prior_width)
-            return_value=sum(dist[0].logpdf(x.T[i]) for i, dist in enumerate(prior_list))
+            return_value=sum(dist[0].logpdf(x.T[i]) for i, dist in enumerate(prior_list) if not self.iso.in_syringe[i] or self.owner_syringe)
             #prior_width = np.full(len(x.T[0]), self.prior_width)
 
         else:
@@ -345,7 +349,7 @@ class prior_isotherm:
                 loc = concentration
                 scale = concentration * prior_width
                 return_value=np.sum( [
-                        [stats.truncnorm.logpdf(x.T[0:self.iso.number_components][i,j],a[i, j], b, loc[i, j], scale[i, j]) for j in range(prior_width.shape[1])]
+                        [stats.truncnorm.logpdf(x.T[0:self.iso.number_components][i,j],a[i, j], b, loc[i, j], scale[i, j]) if mask[i] else 0.0 for j in range(prior_width.shape[1])]
                         for i in range(prior_width.shape[0])
                         ],axis=0)
 
@@ -353,14 +357,14 @@ class prior_isotherm:
                 loc = concentration * np.maximum(1 - prior_width, 0)
                 scale = concentration * (1 + prior_width - np.maximum(1 - prior_width, 0))
                 return_value=np.sum( [
-                    [stats.uniform.logpdf(x.T[0:self.iso.number_components][i,j],loc[i, j], scale[i, j]) for j in range(prior_width.shape[1])]
+                    [stats.uniform.logpdf(x.T[0:self.iso.number_components][i,j],loc[i, j], scale[i, j]) if mask[i] else 0.0 for j in range(prior_width.shape[1])]
                         for i in range(prior_width.shape[0])
                         ],axis=0)
 
             elif self.prior_shape == 'lognormal':
                 s = np.log(1 + prior_width)
                 return_value=np.sum( [
-                    [stats.lognorm.logpdf(x.T[0:self.iso.number_components][i,j],s[i, j], scale=concentration[i, j]) for j in range(prior_width.shape[1])]
+                    [stats.lognorm.logpdf(x.T[0:self.iso.number_components][i,j],s[i, j], scale=concentration[i, j]) if mask[i] else 0.0 for j in range(prior_width.shape[1])]
                         for i in range(prior_width.shape[0])
                         ],axis=0)
 
@@ -376,7 +380,7 @@ class prior_isotherm:
             # Calculate ratio and apply ratio function
             ratio=x.T[self.filter_ind_c1]*vol_inflection/x.T[self.filter_ind_c2]/self.iso.V0
             return_value+=np.array(list(map(self.ratio_func, ratio)))
-
+        
         return np.squeeze(return_value) if shape_return else return_value
 
     def rvs(self, size=1, prior_width=None):
@@ -579,7 +583,14 @@ class prior_combined:
         fixed_samples_set (ndarray): Set of fixed samples if fixed_samples is True.
     """
 
-    def __init__(self, prior_binding_structure, prior_isotherms, cumulative_indices, prior_width_bounds=[],order_iso=[],fixed_samples=None):
+    def __init__(self, prior_binding_structure, prior_isotherms, cumulative_indices, prior_width_bounds=[],order_iso=[],fixed_samples=None,boolean_syringe=False,func_reduce_params=None,func_expand_params=None,posterior=False,posterior_data=None,posterior_indices=None):
+
+        if boolean_syringe:
+            self.boolean_syringe=True
+            self.reduce_params=func_reduce_params
+            self.expand_params=func_expand_params
+        else:
+            self.boolean_syringe=False
 
         # Flatten the prior width bounds and determine its dimensionality
         flattened_prior_width_bounds = [item for sublist in prior_width_bounds for item in (sublist if isinstance(sublist[0], list) else [sublist])]
@@ -587,10 +598,23 @@ class prior_combined:
 
         # Combine bounds from binding structure, isotherms, and prior width bounds
         self.bounds = np.array(list(prior_binding_structure.bounds) + [bound for prior in prior_isotherms for bound in prior.bounds] + [bound for bound in flattened_prior_width_bounds])
+        if self.boolean_syringe:
+            self.bounds=self.reduce_params(self.bounds)
+
         # Calculate total dimensionality
-        self.dim = prior_binding_structure.dim + sum(prior.dim for prior in prior_isotherms) + self.dim_prior_prior_width
+        self.dim = len(self.bounds)
         self.cumulative_indices = cumulative_indices
 
+        # Configure posterior information if provided
+        if posterior:
+            self.posterior=True
+            self.posterior_dist=stats.gaussian_kde(posterior_data.T)
+            self.posterior_indices=posterior_indices
+
+        else:
+            self.posterior=False
+            self.posterior_indices=[]
+        
         # Create uniform prior distributions for prior widths
         self.prior_prior_width=[stats.uniform(loc=bound[0], scale=bound[1]-bound[0]) for bound in flattened_prior_width_bounds]
 
@@ -670,7 +694,12 @@ class prior_combined:
         else:
             return_bounds=list(self.prior_binding_structure.bounds_plot) + [bound for prior in self.prior_isotherms for bound in prior.bounds_plot(prior_width)]
 
-        return np.array(return_bounds)
+        return_array=np.array(return_bounds)
+        
+        if self.boolean_syringe:
+            return_array=self.reduce_params(return_array)
+       
+        return return_array
 
     def logpdf(self, x):
         """
@@ -682,6 +711,9 @@ class prior_combined:
         Returns:
             ndarray: The log-probability density.
         """
+        
+        if self.boolean_syringe:
+            x=self.expand_params(x.T).T
 
         # Calculate log-pdf for binding structure parameters
         return_vector=self.prior_binding_structure.logpdf(x.T[:self.cumulative_indices[1]].T)
@@ -698,11 +730,24 @@ class prior_combined:
             else:
                 return_vector+=sum(prior.logpdf(x.T[self.cumulative_indices[1+i]:self.cumulative_indices[2+i]].T,x.T[self.cumulative_indices[-1]]) for i, prior in enumerate(self.prior_isotherms))
 
-            return_vector+=sum(prior.logpdf(x.T[self.cumulative_indices[-1]+i].T) for i, prior in enumerate(self.prior_prior_width))
+            # Joint posterior prior
+            if self.posterior:
+                temp=self.posterior_dist.logpdf(
+                    x.T[self.cumulative_indices[-1] + np.array(self.posterior_indices)]
+                )
+                if len(temp)==1:
+                    temp=temp[0]
+                return_vector+=temp
+            
+            # Independent priors for all remaining parameters
+            for i, prior in enumerate(self.prior_prior_width):
+                if self.posterior and i in self.posterior_indices:
+                    continue
+                return_vector += prior.logpdf(x.T[self.cumulative_indices[-1] + i])
 
         else:
             return_vector+=sum(prior.logpdf(x.T[self.cumulative_indices[1+i]:self.cumulative_indices[2+i]].T) for i, prior in enumerate(self.prior_isotherms))
-
+        
         return return_vector
 
     def rvs(self, size=1):
@@ -724,8 +769,24 @@ class prior_combined:
 
         # Otherwise, generate random samples from the individual prior components
         else:
+            
+            if self.posterior:
+                ind_random=np.random.choice(range(len(self.posterior_dist.dataset.T)),size)
+            
+            return_vector_prior_width = []
 
-            return_vector_prior_width=[prior.rvs(size) for prior in self.prior_prior_width]
+            for i, prior in enumerate(self.prior_prior_width):
+                if self.posterior and i in self.posterior_indices:
+                    # Take values from the original posterior dataset
+                    j = self.posterior_indices.index(i)
+                    return_vector_prior_width.append(
+                        self.posterior_dist.dataset[j, ind_random]
+                    )
+                else:
+                    # Sample from the independent prior
+                    return_vector_prior_width.append(
+                        prior.rvs(size)
+                    )
 
             return_vector=list(self.prior_binding_structure.rvs(size).T)
 
@@ -741,8 +802,10 @@ class prior_combined:
             else:
                 for prior in self.prior_isotherms:
                         return_vector+= list(prior.rvs(size).T)
-
-            return np.array(return_vector+return_vector_prior_width).T
+            return_array=np.array(return_vector+return_vector_prior_width).T
+            if self.boolean_syringe:
+                return_array=self.reduce_params(return_array.T).T
+            return return_array
 
 
 
@@ -810,7 +873,7 @@ class prior_thermo:
         Returns:
             ndarray: The log-probability density.
         """
-
+        
         # Calculate log-pdf based on uniform priors for parameters not informed by the posterior
         return_vector=sum(stats.uniform.logpdf(x.T[i],loc=self.bounds[i,0],scale=self.bounds[i,1]-self.bounds[i,0]) for i in range(self.dim) if i not in self.posterior_indices)
 
@@ -827,7 +890,7 @@ class prior_thermo:
             return_vector+=stats.uniform.logpdf(sum_total,loc=self.ddg_bounds[i,0],scale=self.ddg_bounds[i,1]-self.ddg_bounds[i,0])
             sum_total=sum(combination[k]*x.T[k+self.dimv] for k in range(len(combination)))
             return_vector+=stats.uniform.logpdf(sum_total,loc=self.ddh_bounds[i,0],scale=self.ddh_bounds[i,1]-self.ddh_bounds[i,0])
-
+        
         return return_vector
 
     def rvs(self, size=1):
@@ -911,7 +974,7 @@ class bayesian_run:
         path (str): Output path for results.
     """
 
-    def __init__(self, binding, list_isotherms, path, prior_width_bounds=[]):
+    def __init__(self, binding, list_isotherms, path, prior_width_bounds=[], same_syringe=[]):
         """
         Initializes the bayesian_run object.
 
@@ -920,24 +983,64 @@ class bayesian_run:
             list_isotherms (list): List of isotherm data objects.
             path (str): Output path for results.
             prior_width_bounds (list, optional): Bounds for prior widths. Defaults to [].
+            same_syringe (list, optional): List of pairs of isotherms that were generated using the same syringe load
         """
 
         self.binding=binding # Store binding data
         self.list_isotherms=list_isotherms # Store list of isotherms
         self.number_isotherms=len(list_isotherms) # Store number of isotherms
+        self.same_syringe=same_syringe
+        # Build syringe owner map
+        self.syringe_owner = {i: i for i in range(self.number_isotherms)}  # default: own syringe
+        
+        for group in same_syringe:
+
+            # allow old pair format too
+            if len(group) < 2:
+                raise ValueError("Each same_syringe group must contain at least 2 isotherms")
+        
+            owner = group[0]
+        
+            for iso_idx in group[1:]:
+                self.syringe_owner[iso_idx] = owner
+
+        self.boolean_syringe = False if len(same_syringe)==0 else True
+        
         # Calculate cumulative indices for parameter slicing
         self.cumulative_indices = np.cumsum([self.binding.number_stages]*2+[iso.number_components+2 for iso in self.list_isotherms])
 
         # Flatten prior width bounds and calculate its dimensionality
         flattened_prior_width_bounds = [item for sublist in prior_width_bounds for item in (sublist if isinstance(sublist[0], list) else [sublist])]
         prior_prior_width=len(flattened_prior_width_bounds)
-        # Calculate total dimensionality of the parameter space
-        self.n_dim = self.cumulative_indices[-1]+prior_prior_width
-
-        # Generate labels for the parameters
-        self.labels = np.concatenate((np.char.add('g',self.binding.binding_states),np.char.add('h',self.binding.binding_states)))
-        for i, isotherm in enumerate(self.list_isotherms):
-            self.labels=np.concatenate((self.labels,np.char.add('iso'+str(i+1)+'_',np.char.add(isotherm.names_components,np.where(isotherm.in_syringe, '_s', '_c'))),['iso'+str(i+1)+'_dh0'],['iso'+str(i+1)+'_sigma']))
+        self.prior_prior_width=prior_prior_width
+        # ---- Labels ----
+        self.labels = np.concatenate((
+            np.char.add('g', self.binding.binding_states),
+            np.char.add('h', self.binding.binding_states)
+        ))
+    
+        for i, iso in enumerate(self.list_isotherms):
+            owner = self.syringe_owner[i]
+        
+            for j, comp in enumerate(iso.names_components):
+                if iso.in_syringe[j]:
+                    if owner == i:
+                        # syringe concentration: keep only if owner
+                        self.labels = np.concatenate((self.labels, [f'iso{i+1}_{comp}_s']))
+                    else:
+                        # non-owner: skip syringe completely
+                        continue
+                else:
+                    # cell concentration: always included
+                    self.labels = np.concatenate((self.labels, [f'iso{i+1}_{comp}_c']))
+        
+            # dh0 and sigma always at the end
+            self.labels = np.concatenate((
+                self.labels,
+                [f'iso{i+1}_dh0'],
+                [f'iso{i+1}_sigma']
+            ))
+            
         if prior_prior_width==1:
             self.labels=np.concatenate((self.labels,['prior_width']))
         elif prior_prior_width>1:
@@ -952,7 +1055,8 @@ class bayesian_run:
                     self.labels = np.concatenate(
                         (self.labels, [f"prior_width_{self.binding.names_components[i]}"])
                     )
-
+        self.n_dim = len(self.labels)
+        self.n_dim_long=self.cumulative_indices[-1] + prior_prior_width
         # Create output directories if they don't exist
         if not os.path.exists(path):
             os.makedirs(path)
@@ -964,6 +1068,84 @@ class bayesian_run:
         if not os.path.exists(self.path + 'data/'):
             os.makedirs(self.path + 'data/')
 
+        # Build mapping structures
+        self._build_index_arrays(prior_prior_width)
+        
+    def _build_index_arrays(self, prior_prior_width):
+        """
+        Precompute two index arrays:
+        - self.full_to_reduced_idx: length = reduced dim
+        - self.reduced_to_full_idx: length = full dim
+        """
+
+        full_idx = 0
+        reduced_idx = 0
+        full_to_reduced_list = []
+        reduced_to_full_list = []
+
+        # g and h
+        for _ in range(self.binding.number_stages * 2):
+            full_to_reduced_list.append(full_idx)
+            reduced_to_full_list.append(reduced_idx)
+            full_idx += 1
+            reduced_idx += 1
+
+        # owners lookup by component name
+        owner_lookup = {}
+
+        for i, iso in enumerate(self.list_isotherms):
+            owner = self.syringe_owner[i]
+            if owner == i:
+                owner_lookup[i] = {}
+
+            for j, comp in enumerate(iso.names_components):
+                if iso.in_syringe[j]:
+                    if owner == i:
+                        full_to_reduced_list.append(full_idx)
+                        reduced_to_full_list.append(reduced_idx)
+                        owner_lookup[i][comp] = reduced_idx
+                        reduced_idx += 1
+                    else:
+                        # alias to owner's reduced index
+                        reduced_to_full_list.append(owner_lookup[owner][comp])
+                else:
+                    full_to_reduced_list.append(full_idx)
+                    reduced_to_full_list.append(reduced_idx)
+                    reduced_idx += 1
+                full_idx += 1
+
+            # dh0
+            full_to_reduced_list.append(full_idx)
+            reduced_to_full_list.append(reduced_idx)
+            full_idx += 1
+            reduced_idx += 1
+
+            # sigma
+            full_to_reduced_list.append(full_idx)
+            reduced_to_full_list.append(reduced_idx)
+            full_idx += 1
+            reduced_idx += 1
+
+        # prior widths
+        for _ in range(prior_prior_width):
+            full_to_reduced_list.append(full_idx)
+            reduced_to_full_list.append(reduced_idx)
+            full_idx += 1
+            reduced_idx += 1
+
+        # convert to arrays
+        self.full_to_reduced_idx = np.array(full_to_reduced_list, dtype=int)
+        self.reduced_to_full_idx = np.array(reduced_to_full_list, dtype=int)
+
+    # ------------------- Reduce / Expand -------------------
+    def reduce_params(self, full_array):
+        """Vectorized reduce: full → reduced"""
+        return full_array[self.full_to_reduced_idx]
+
+    def expand_params(self, reduced_array):
+        """Vectorized expand: reduced → full"""
+        return reduced_array[self.reduced_to_full_idx]
+    
     def log_like(self, parameters):
         """
         Calculates the log-likelihood of the data given the parameters.
@@ -974,7 +1156,9 @@ class bayesian_run:
         Returns:
             float: The log-likelihood.
         """
-
+        if self.boolean_syringe:
+            parameters=self.expand_params(parameters)
+            
         logl=0
         for i, iso in enumerate(self.list_isotherms):
             # Calculate predicted dq values for the current isotherm
@@ -994,7 +1178,7 @@ class bayesian_run:
 
         return logl
 
-    def get_prior(self, bounds, dd_combinations, ddg_bounds, ddh_bounds,  posterior, prior_shape, filtering, prior_width=[1], nuisance_bounds = np.array([[-50.0, 50.0],[0.001, 10.0]]), posterior_indices=None, posterior_data=None, jeffreys_sigma=False,  h0_auto=True, prior_width_bounds=[],order_iso=[],fixed_samples=None):
+    def get_prior(self, bounds, dd_combinations, ddg_bounds, ddh_bounds,  posterior, posterior_conc, prior_shape, filtering, prior_width=[1], nuisance_bounds = np.array([[-50.0, 50.0],[0.001, 10.0]]), posterior_indices=None, posterior_data=None,posterior_conc_indices=None, posterior_conc_data=None, jeffreys_sigma=False,  h0_auto=True, prior_width_bounds=[],order_iso=[],fixed_samples=None):
         """
         Creates a combined prior distribution for the Bayesian run.
 
@@ -1058,13 +1242,13 @@ class bayesian_run:
             prior_isotherms=[]
             for i,iso in enumerate(self.list_isotherms):
                 prior_width_i=[name_to_width[name][name_to_order[name][i]] for name in iso.names_components]
-                prior_isotherms.append(iso.get_prior(prior_shape=prior_shape, filtering=filtering,  prior_width=prior_width_i, nuisance_bounds = nuisance_bounds, jeffreys_sigma=jeffreys_sigma, h0_auto=h0_auto))
+                prior_isotherms.append(iso.get_prior(prior_shape=prior_shape, filtering=filtering,  prior_width=prior_width_i, nuisance_bounds = nuisance_bounds, jeffreys_sigma=jeffreys_sigma, h0_auto=h0_auto,owner_syringe=(self.syringe_owner[i] == i)))
 
         else:
-            prior_isotherms=[iso.get_prior(prior_shape=prior_shape, filtering=filtering,  prior_width=prior_width, nuisance_bounds = nuisance_bounds, jeffreys_sigma=jeffreys_sigma, h0_auto=h0_auto) for iso in self.list_isotherms]
+            prior_isotherms=[iso.get_prior(prior_shape=prior_shape, filtering=filtering,  prior_width=prior_width, nuisance_bounds = nuisance_bounds, jeffreys_sigma=jeffreys_sigma, h0_auto=h0_auto,owner_syringe=(self.syringe_owner[i] == i)) for i,iso in enumerate(self.list_isotherms)]
 
         # Return a combined prior object
-        return prior_combined(prior_binding, prior_isotherms, self.cumulative_indices, prior_width_bounds, order_iso_prior,fixed_samples)
+        return prior_combined(prior_binding, prior_isotherms, self.cumulative_indices, prior_width_bounds, order_iso_prior,fixed_samples,self.boolean_syringe,self.reduce_params,self.expand_params,posterior_conc, posterior_conc_data, posterior_conc_indices)
 
     def get_full_distribution(self, bounds, dd_combinations, ddg_bounds, ddh_bounds, posterior_data):
         """
@@ -1373,29 +1557,43 @@ class bayesian_run:
 
         return samples_reweighted, logl_reweighted, logz
 
-    def create_synthetic_data_from_samples(self, samples, path):
+    def create_synthetic_data_from_samples(self, samples, path, n_medoid=2000, seed=None):
         """
-        Creates synthetic isotherm data from sampled parameters.
-
-        Args:
-            samples (ndarray): Sampled parameters.
-            path (str): Output path for synthetic data.
+        Creates synthetic isotherms from the geometric medoid of the samples, reproducing each
+        experimental isotherm's injection schedule, skipped injections, T and V0.
+        n_medoid: subsample size for the medoid (full cdist is O(N^2) in memory).
         """
+        rng = np.random.default_rng(seed)
+        if len(samples) > n_medoid:
+            samples = samples[rng.choice(len(samples), n_medoid, replace=False)]
 
-        # Compute the geometric medoid of the samples
-        medoid=geometric_medoid(samples)
+        medoid = geometric_medoid(samples)
+        if self.boolean_syringe:
+            medoid = self.expand_params(medoid)   # reduced -> full parameter vector
 
-        dg = medoid[:self.cumulative_indices[0]],
-        dh = medoid[self.cumulative_indices[0]:self.cumulative_indices[1]],
+        dg = medoid[:self.cumulative_indices[0]]
+        dh = medoid[self.cumulative_indices[0]:self.cumulative_indices[1]]
 
-        # Create and save synthetic isotherms for each original isotherm
-        for i,iso in enumerate(self.list_isotherms):
+        for i, iso in enumerate(self.list_isotherms):
+            block = medoid[self.cumulative_indices[1+i]:self.cumulative_indices[2+i]]
+            nc = iso.number_components
 
-            total_concentrations = medoid[self.cumulative_indices[1+i]:self.cumulative_indices[2+i]][:iso.number_components],
-            dh_0 = medoid[self.cumulative_indices[1+i]:self.cumulative_indices[2+i]][iso.number_components]
-            sigma = medoid[self.cumulative_indices[1+i]:self.cumulative_indices[2+i]][iso.number_components+1]
-
-            iso_syn=self.binding.synthetic_isotherm(dg, dh, total_concentrations, dh_0, sigma, iso.names_components, iso.concentration_estimate, iso.in_syringe, iso.filter_prior, iso.inj_list[0]*1e6, iso.inj_list[-1]*1e6, len(iso.inj_list)+1, iso.Temp , iso.V0)
+            iso_syn = self.binding.synthetic_isotherm(
+                dg, dh,
+                total_concentrations=block[:nc],
+                dh_0=block[nc],
+                sigma=block[nc+1],
+                names_components_syn=iso.names_components,
+                concentration_estimate_syn=iso.concentration_estimate,
+                in_syringe_syn=iso.in_syringe,
+                filter_prior_syn=iso.filter_prior,
+                custom_inj_list=iso.inj_list*1e6,          # exact schedule, back to uL
+                skipped_injections_syn=iso.skipped_injections,
+                Temp=iso.Temp,
+                V0=iso.V0,
+                per_entry=True,
+                show_plot=False,
+            )
             iso_syn.save(path, 'iso'+str(i+1))
 
     def compute_dd_samples(self, samples, dd_combinations, labels=None):
@@ -1687,7 +1885,7 @@ class bayesian_run:
 
         figures = []
         # Select random indices from samples for plotting
-        inds = np.random.randint(list(map(len,samples)), size=(1000,len(samples)))
+        inds = np.random.randint(list(map(len,samples)), size=(100,len(samples)))
 
         # Plot predicted isotherms for each original isotherm
         for j, iso in enumerate(self.list_isotherms):
@@ -1698,7 +1896,8 @@ class bayesian_run:
             for k in range(len(samples)):
                 for i, ind in enumerate(inds[:,k]):
                     parameters = samples[k][ind]
-
+                    if self.boolean_syringe:
+                        parameters=self.expand_params(parameters)
                     # Calculate predicted dq values
                     y_pred_i = iso.get_dq_list(dg = parameters[:self.cumulative_indices[0]],
                                                  dh = parameters[self.cumulative_indices[0]:self.cumulative_indices[1]],
@@ -1707,18 +1906,19 @@ class bayesian_run:
 
                     # Plot predicted isotherm with transparency
                     if size_mini:
-                        ax.plot(y_pred_i[1:], alpha=0.01, color=colors[k],linewidth=0.3)
+                        ax.plot(y_pred_i[1:], alpha=0.1, color=colors[k],linewidth=0.3)
                     else:
-                        ax.plot(y_pred_i, alpha=0.01, color=colors[k])
+                        ax.plot(y_pred_i, alpha=0.1, color=colors[k])
                         
             # Plot original isotherm data
             if size_mini:
                 ax.plot(iso.dq_list[1:], ls='None', color='black', marker='o',ms=2)
                 ax.plot([x for x in iso.skipped_injections[1:]],iso.dq_list[[x - 1 for x in iso.skipped_injections[1:]]], ms=2,ls='None', color='r', marker='o')
-                ax.set_xticks([])
-                ax.set_yticks([])
-                ax.tick_params(labelbottom=False, labelleft=False)
+                #ax.set_xticks([])
+                #ax.set_yticks([])
+                #ax.tick_params(labelbottom=False)
                 ax.set_ylim(min(iso.dq_list[1:])-2,max(iso.dq_list[1:])+2)
+                #ax.set_ylim(-85,4)
             else:
                 ax.plot(iso.dq_list, ls='None', color='black', marker='o')
                 ax.plot([x - 1 for x in iso.skipped_injections],iso.dq_list[[x - 1 for x in iso.skipped_injections]], ls='None', color='r', marker='o')
@@ -1812,7 +2012,7 @@ class binding_structure:
 
         free_concentrations=np.abs(free_concentrations)+1e-15 # Add a small value to avoid division by zero
         common = np.prod((free_concentrations)**self.components,axis=1)*self.degeneracy/k*self.components.T
-        jacobian = np.eye(len(free_concentrations))-np.sum(common[:, None, :] * self.components.T[None, :, :], axis=2) / (free_concentrations[None, :])
+        jacobian = -np.eye(len(free_concentrations))-np.sum(common[:, None, :] * self.components.T[None, :, :], axis=2) / (free_concentrations[None, :])
 
         return jacobian
 
@@ -1937,97 +2137,83 @@ class binding_structure:
         # Create and return the reduced binding structure and the filter array
         return binding_structure(self.components[filter][:,iso_indexes_for_filter], names_components, self.degeneracy[filter], binding_states=self.binding_states[filter]), filter
 
-    def synthetic_isotherm(self, dg, dh, total_concentrations, dh_0, sigma, names_components_syn, concentration_estimate_syn, in_syringe_syn, filter_prior_syn=None, first_inj_vol= 2, inj_vol = 10, inj_count = 35, Temp=298.15 , V0 = 1.42e-3, show_concs=False, colors= [
-                                                                                                                                                                                                                                                                    'tab:blue', 'tab:orange', 'tab:green', 'tab:red', 'tab:purple',
-                                                                                                                                                                                                                                                                    'tab:brown', 'tab:pink', 'tab:grey', 'tab:olive', 'tab:cyan',
-                                                                                                                                                                                                                                                                    'darkblue', 'gold', 'lime', 'crimson', 'indigo',
-                                                                                                                                                                                                                                                                    'maroon', 'teal', 'turquoise', 'lightgreen', 'darkorange',
-                                                                                                                                                                                                                                                                    'navy', 'magenta', 'salmon', 'orchid', 'darkgrey'
-                                                                                                                                                                                                                                                                    ]):
+    def synthetic_isotherm(self, dg, dh, total_concentrations, dh_0, sigma, names_components_syn,
+                           concentration_estimate_syn, in_syringe_syn, filter_prior_syn=None,
+                           first_inj_vol=2, inj_vol=10, inj_count=35, custom_inj_list=None,
+                           Temp=298.15, V0=1.42e-3, show_concs=False, per_entry=False,
+                           skipped_injections_syn=None, show_plot=True,
+                           colors=['tab:blue', 'tab:orange', 'tab:green', 'tab:red', 'tab:purple',
+                                   'tab:brown', 'tab:pink', 'tab:grey', 'tab:olive', 'tab:cyan',
+                                   'darkblue', 'gold', 'lime', 'crimson', 'indigo',
+                                   'maroon', 'teal', 'turquoise', 'lightgreen', 'darkorange',
+                                   'navy', 'magenta', 'salmon', 'orchid', 'darkgrey']):
         """
-        Generates synthetic isotherm data based on the binding structure and provided parameters.
-
-        This method simulates an ITC experiment to produce a synthetic isotherm
-        (a plot of differential heat per injection versus injection number)
-        based on given binding parameters and experimental conditions.
-
-        Args:
-            dg (ndarray): Standard Gibbs free energies of binding.
-            dh (ndarray): Standard enthalpies of binding.
-            total_concentrations (ndarray): Total concentrations of components.
-            dh_0 (float): Differential heat of injection before binding.
-            sigma (float): Standard deviation of the noise in the simulated data.
-            names_components_syn (list): Names of components for the synthetic isotherm.
-            concentration_estimate_syn (ndarray): Estimated concentrations for the synthetic isotherm.
-            in_syringe_syn (ndarray): Boolean array indicating which components are in the syringe.
-            filter_prior_syn (ndarray, optional): Prior filtering information. Defaults to None.
-            first_inj_vol (float, optional): Volume of the first injection in uL. Defaults to 2.
-            inj_vol (float, optional): Volume of subsequent injections in uL. Defaults to 10.
-            inj_count (int, optional): Number of injections after the first. Defaults to 35.
-            Temp (float, optional): Temperature in Kelvin. Defaults to 298.15.
-            V0 (float, optional): Initial volume of the cell in L. Defaults to 1.42e-3.
-            show_concs (bool, optional): Whether to plot the concentrations of species during the simulation. Defaults to False.
-            colors (list, optional): List of colors for plotting. Defaults to a predefined list.
-
-        Returns:
-            isotherm: An isotherm object containing the synthetic data.
+        per_entry=False: total_concentrations, concentration_estimate_syn, in_syringe_syn and
+                         filter_prior_syn are indexed over ALL components of this binding
+                         structure (old behaviour). Names must be unique.
+        per_entry=True:  these arrays are given per entry, in the order of names_components_syn.
+                         Required when a component appears in both cell and syringe.
         """
-
-        # Define injection volumes
-        inj_list_syn = [first_inj_vol*1e-6] + [inj_vol*1e-6]*inj_count
-
-        # Define skipped injections (usually the first one)
-        skipped_injections_syn = [1]
-
-        # Get indices of components relevant to the synthetic isotherm
-        iso_indexes = [i for i, name in enumerate(self.names_components) if name in names_components_syn]
-
-        # Combine true parameters for potential use (e.g., plotting truths)
-        truths_syn=list(dg)+list(dh)+list(total_concentrations[iso_indexes])+[dh_0]+[sigma]
-
-        # Filter prior information if provided
-        if filter_prior_syn is None:
-            filter_prior=None
+        # Injection volumes (uL -> L)
+        if custom_inj_list is None:
+            inj_list_syn = [first_inj_vol*1e-6] + [inj_vol*1e-6]*inj_count
         else:
-            filter_prior=filter_prior_syn[iso_indexes]
+            inj_list_syn = [x*1e-6 for x in list(custom_inj_list)]
 
-        # Create a synthetic isotherm object
-        isotherm_syn=isotherm(self, inj_list_syn=inj_list_syn, skipped_injections_syn=skipped_injections_syn, concentration_estimate_syn=concentration_estimate_syn[iso_indexes], in_syringe_syn=in_syringe_syn[iso_indexes], filter_prior_syn=filter_prior, names_components_syn=names_components_syn,  truths_syn= truths_syn, Temp=Temp , V0=V0)
-        # Plot the generated synthetic isotherm
-        fig=isotherm_syn.plot(dg, dh, total_concentrations[iso_indexes], dh_0)
-        fig.show()
+        skipped_syn = [1] if skipped_injections_syn is None else list(skipped_injections_syn)
+        names_syn = np.asarray(names_components_syn)
 
-        # Optionally show concentration profiles during the simulation
+        if per_entry:
+            n = len(names_syn)
+            for label, arr in (('total_concentrations', total_concentrations),
+                               ('concentration_estimate_syn', concentration_estimate_syn),
+                               ('in_syringe_syn', in_syringe_syn)):
+                if len(arr) != n:
+                    raise ValueError(f"{label} has length {len(arr)}, expected {n} (one per entry)")
+            conc_syn = np.asarray(total_concentrations, dtype=float)
+            est_syn = np.asarray(concentration_estimate_syn, dtype=float)
+            insyr_syn = np.asarray(in_syringe_syn, dtype=bool)
+            filt_syn = None if filter_prior_syn is None else np.asarray(filter_prior_syn)
+        else:
+            if len(set(names_syn)) != len(names_syn):
+                raise ValueError("Duplicate component names require per_entry=True")
+            idx = [list(self.names_components).index(name) for name in names_syn]
+            conc_syn = np.asarray(total_concentrations, dtype=float)[idx]
+            est_syn = np.asarray(concentration_estimate_syn, dtype=float)[idx]
+            insyr_syn = np.asarray(in_syringe_syn, dtype=bool)[idx]
+            filt_syn = None if filter_prior_syn is None else np.asarray(filter_prior_syn)[idx]
+
+        truths_syn = list(dg) + list(dh) + list(conc_syn) + [dh_0] + [sigma]
+
+        isotherm_syn = isotherm(self, inj_list_syn=inj_list_syn, skipped_injections_syn=skipped_syn,
+                                concentration_estimate_syn=est_syn, in_syringe_syn=insyr_syn,
+                                filter_prior_syn=filt_syn, names_components_syn=names_syn,
+                                truths_syn=truths_syn, Temp=Temp, V0=V0)
+
+        fig = isotherm_syn.plot(dg, dh, conc_syn, dh_0)
+        if show_plot:
+            fig.show()
+        else:
+            plt.close(fig)
+
         if show_concs:
-            concs = isotherm_syn.get_conc(dg, dh, total_concentrations[iso_indexes], dh_0) # Get concentrations of species
-            labels = np.concatenate((isotherm_syn.binding.names_components, isotherm_syn.binding.binding_states)) # Create labels for species
-
-            # Create a single figure with two subplots for linear and log scale concentration plots
+            concs = isotherm_syn.get_conc(dg, dh, conc_syn, dh_0)
+            labels = np.concatenate((isotherm_syn.binding.names_components, isotherm_syn.binding.binding_states))
             fig, axes = plt.subplots(1, 2, figsize=(14, 6))
-
-            # Left plot: Linear scale
             for i in range(len(concs.T)):
                 axes[0].plot(concs.T[i], label=labels[i], color=colors[i])
+                axes[1].plot(concs.T[i], label=labels[i], color=colors[i])
             axes[0].set_title('Linear Scale', fontsize=14)
             axes[0].set_ylabel('Concentration', fontsize=12)
-
-            # Right plot: Log scale
-            for i in range(len(concs.T)):
-                axes[1].plot(concs.T[i], label=labels[i], color=colors[i])
             axes[1].set_title('Log Scale', fontsize=14)
             axes[1].set_yscale('log')
-
-            # Combine legends and adjust placement
             handles, labels = axes[0].get_legend_handles_labels()
-            fig.legend(
-                handles, labels, loc='lower center', ncol=12, fontsize=10, frameon=False, bbox_to_anchor=(0.5, -0.05)
-            )
-
-            # Adjust layout and display the plot
-            fig.tight_layout(rect=[0, 0, 1, 0.95])  # Leave space at the bottom for the legend
+            fig.legend(handles, labels, loc='lower center', ncol=12, fontsize=10,
+                       frameon=False, bbox_to_anchor=(0.5, -0.05))
+            fig.tight_layout(rect=[0, 0, 1, 0.95])
             plt.show()
 
-        return isotherm_syn # Return the synthetic isotherm object
+        return isotherm_syn
 
 class isotherm:
     """
@@ -2181,9 +2367,22 @@ class isotherm:
             # Concentration scaling for each component after injection
             self.conc_scaling[:,i+1] = (1 - dcum) * (self.in_syringe) + dcum * (~self.in_syringe)
 
-        # Reduce the binding structure to include only components relevant to this isotherm
-        self.binding, self.filter=binding.reduce(self.names_components)
-
+        
+        # --- entries (file columns) vs. chemical species (unique names) ---
+        for flag in (True, False):
+            names = self.names_components[self.in_syringe == flag]
+            if len(names) != len(set(names)):
+                raise ValueError(f"A component appears twice with in_syringe={flag} in {filepath}")
+        
+        _, first_idx = np.unique(self.names_components, return_index=True)
+        self.species_names = self.names_components[np.sort(first_idx)]   # order of first appearance
+        self.number_species = len(self.species_names)
+        # (n_species x n_entries) 0/1 matrix: species_conc = entry_to_species @ entry_conc
+        self.entry_to_species = (self.species_names[:, None] == self.names_components[None, :]).astype(float)
+        
+        # Reduce the binding structure to the unique species
+        self.binding, self.filter = binding.reduce(self.species_names)
+                
         # Check if reactions occur in the syringe
         self.binding_syr, self.filter_syr = binding.reduce(self.names_components[self.in_syringe])
         if len(self.binding_syr.binding_states)==0:
@@ -2225,6 +2424,7 @@ class isotherm:
             synth_file.write('\n' + 'concentration_estimate,' + ','.join(map(str,self.concentration_estimate)))
             synth_file.write('\n' + 'in_syringe,' + ','.join(map(str,self.in_syringe)))
             synth_file.write('\n' + 'T,' + str(self.Temp-273.15))
+            synth_file.write('\n' + 'V0,' + str(self.V0))
             if self.filter_prior is not None:
                 synth_file.write('\n' + 'filter_prior,' + ','.join(map(str,self.filter_prior)))
             if self.truths is not None:
@@ -2252,7 +2452,7 @@ class isotherm:
 
         k = np.exp(dg/(R*self.Temp))[self.filter] # Calculate association binding constants for relevant stages
 
-        concentrations_for_solver = total_concentrations*self.conc_scaling.T # Concentrations after each injection
+        concentrations_for_solver = (total_concentrations*self.conc_scaling.T) @ self.entry_to_species.T
         q_list = np.empty(len(concentrations_for_solver)) # Initialize array for total heat
 
         # Calculate heat change in the syringe if reaction occurs
@@ -2343,7 +2543,7 @@ class isotherm:
 
         k = np.exp(dg/(R*self.Temp))[self.filter] # Calculate association binding constants for relevant stages
 
-        concentrations_for_solver = total_concentrations*self.conc_scaling.T # Concentrations after each injection
+        concentrations_for_solver = (total_concentrations*self.conc_scaling.T) @ self.entry_to_species.T
         fc_list = np.empty(shape=concentrations_for_solver.shape) # Initialize array for free concentrations
 
         # Solve for free concentrations after each injection
@@ -2375,7 +2575,7 @@ class isotherm:
         return np.concatenate((fc_list,conc_binding),axis=1)
 
 
-    def get_prior(self, prior_shape, filtering,  prior_width=1, nuisance_bounds = np.array([[-50.0, 50.0],[0.001, 10.0]]), jeffreys_sigma=False, h0_auto=True):
+    def get_prior(self, prior_shape, filtering,  prior_width=1, nuisance_bounds = np.array([[-50.0, 50.0],[0.001, 10.0]]), jeffreys_sigma=False, h0_auto=True, owner_syringe=True):
         """
         Creates a prior distribution object for the isotherm parameters.
 
@@ -2390,13 +2590,13 @@ class isotherm:
         Returns:
             prior_isotherm: A prior_isotherm distribution object.
         """
-        if (self.filter_prior is not None) and filtering:
+        if (self.filter_prior is not None) and filtering and owner_syringe:
             # Use filtering if filter_prior is available and filtering is enabled
             return prior_isotherm(iso=self, prior_shape=prior_shape, filtering=filtering, prior_width=prior_width, nuisance_bounds=nuisance_bounds, jeffreys_sigma=jeffreys_sigma, h0_auto=h0_auto)
 
         else:
             # Otherwise, create a prior without filtering
-            return prior_isotherm(iso=self, prior_shape=prior_shape, filtering=False, prior_width=prior_width, nuisance_bounds=nuisance_bounds, jeffreys_sigma=jeffreys_sigma, h0_auto=h0_auto)
+            return prior_isotherm(iso=self, prior_shape=prior_shape, filtering=False, prior_width=prior_width, nuisance_bounds=nuisance_bounds, jeffreys_sigma=jeffreys_sigma, h0_auto=h0_auto, owner_syringe=owner_syringe)
 
     def plot(self, dg, dh, total_concentrations, dh_0):
         """
