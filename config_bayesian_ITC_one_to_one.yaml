@@ -76,6 +76,8 @@ prior_width_bounds: [[0,2],[0,2]] # more complicated example: prior_width_bounds
 # of the respective prior_width_bounds entry used as a prior range for that specific isotherm
 order_isotherms: [] # more complicated example: order_isotherms: [[0,1,1],[0,0,0]]
 
+# If multiple isotherms share the same syringe concentration, name the pairs (in order of appearance in isotherms), e.g., [[0,1],[2,3,4],[5,6,7],[12,13]]
+same_syringe: []
 # List of file paths to the isotherm data files.
 isotherms: ['isotherms/syn_4_2.csv',
             'isotherms/syn_4_4.csv',
