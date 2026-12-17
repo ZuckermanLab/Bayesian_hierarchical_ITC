@@ -60,6 +60,13 @@ posterior_path: 'data_posterior/'
 # Indices of parameters in the posterior data to be used if posterior is True.
 posterior_indices: []
 
+# If True, use a posterior distribution from a previous run as a prior for the concentrations.
+posterior_concentration: False
+# Path to the data directory of the previous run if posterior is True.
+posterior_concentration_path: 'data_posterior_concentration/'
+# Indices of parameters in the posterior data to be used if posterior is True.
+posterior_concentration_indices: []
+
 # If True, apply filtering based on concentration ratio during prior sampling for isotherms.
 filtering: True
 # Define the shape of the prior distribution for isotherm parameters ('uniform', 'gaussian', or 'lognormal').
